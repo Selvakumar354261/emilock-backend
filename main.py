@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
+from contextlib import asynccontextmanager
 import psycopg2
 import os
 import json
@@ -9,6 +10,9 @@ import secrets
 from dotenv import load_dotenv
 import firebase_admin
 from firebase_admin import credentials
+from sqlalchemy import create_engine
+
+from models import Base
 
 load_dotenv()
 
@@ -51,7 +55,18 @@ def require_device_key(x_device_key: Optional[str] = Header(default=None)):
     ):
         raise HTTPException(status_code=401, detail="Invalid or missing device key")
 
-app = FastAPI()
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Create any missing tables. Existing tables are left untouched.
+    Base.metadata.create_all(bind=engine)
+    yield
+    engine.dispose()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
