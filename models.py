@@ -60,6 +60,7 @@ class Device(Base):
     lock_status = Column(String(10), server_default="unlocked")
     provisioned_at = Column(DateTime, server_default=func.now())
     last_seen = Column(DateTime)
+    unlock_secret = Column(Text)  # hex; offline unlock codes (see generate_unlock_code)
 
 
 class LockCommand(Base):

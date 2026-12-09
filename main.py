@@ -7,6 +7,10 @@ import psycopg2
 import os
 import json
 import secrets
+import hmac
+import hashlib
+import time
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 import firebase_admin
 from firebase_admin import credentials, messaging
@@ -79,6 +83,7 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SCHEMA_UPGRADES = [
     "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS status VARCHAR(10)",
     "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS error TEXT",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS unlock_secret TEXT",
 ]
 
 
@@ -239,23 +244,33 @@ def register_device_token(payload: DeviceTokenRegister):
     """Create the device on first contact, and store its FCM token if one is sent.
 
     A call without a token (or with an empty one) never erases a stored token.
+
+    The device's offline-unlock secret is created on first registration and returned
+    ONLY in the response that creates it. The device key is public (it ships in the
+    APK), so returning it on every call would let anyone who knows a serial fetch the
+    secret and generate their own unlock codes.
     """
     token = payload.fcm_token or None
+    new_secret = secrets.token_hex(32)
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO devices (device_serial, fcm_token, last_seen)
-        VALUES (%s, %s, NOW())
+        INSERT INTO devices (device_serial, fcm_token, last_seen, unlock_secret)
+        VALUES (%s, %s, NOW(), %s)
         ON CONFLICT (device_serial)
         DO UPDATE SET fcm_token = COALESCE(EXCLUDED.fcm_token, devices.fcm_token),
-                      last_seen = NOW()
-        RETURNING id, fcm_token IS NOT NULL
-    """, (payload.device_serial, token))
-    device_id, has_token = cur.fetchone()
+                      last_seen = NOW(),
+                      unlock_secret = COALESCE(devices.unlock_secret, EXCLUDED.unlock_secret)
+        RETURNING id, fcm_token IS NOT NULL, unlock_secret = %s
+    """, (payload.device_serial, token, new_secret, new_secret))
+    device_id, has_token, secret_created = cur.fetchone()
     conn.commit()
     cur.close()
     conn.close()
-    return {"device_id": device_id, "status": "registered", "has_fcm_token": has_token}
+    result = {"device_id": device_id, "status": "registered", "has_fcm_token": has_token}
+    if secret_created:
+        result["unlock_secret"] = new_secret
+    return result
 
 
 @app.post("/api/devices/location", dependencies=[Depends(require_device_key)])
@@ -402,3 +417,47 @@ def list_devices():
         }
         for r in rows
     ]
+
+
+# ---------- Offline unlock codes ----------
+
+# Codes change every 10 minutes. The phone accepts the previous, current and next
+# step (clock drift, time to read the code out), so a code works for 10-20 minutes.
+# Must match UnlockCode.kt in the app.
+UNLOCK_CODE_STEP_SECONDS = 600
+
+
+def generate_unlock_code(secret_hex: str, device_serial: str, counter: int) -> str:
+    """6-digit HOTP-style code: HMAC-SHA256(secret, "<serial>:<counter>") with RFC 4226
+    dynamic truncation. counter = unix_time // UNLOCK_CODE_STEP_SECONDS."""
+    digest = hmac.new(
+        bytes.fromhex(secret_hex), f"{device_serial}:{counter}".encode(), hashlib.sha256
+    ).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+@app.get("/api/admin/devices/{device_serial}/unlock-code", dependencies=[Depends(require_admin_key)])
+def get_unlock_code(device_serial: str):
+    """Code the customer can type on the lock screen (long-press the title) to unlock
+    without internet. Does not change devices.lock_status: the server can't know
+    whether or when the code is used."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT unlock_secret FROM devices WHERE device_serial = %s", (device_serial,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if not row[0]:
+        raise HTTPException(status_code=409, detail="Device has no unlock secret yet (not registered with v6+)")
+
+    counter = int(time.time()) // UNLOCK_CODE_STEP_SECONDS
+    valid_until = datetime.fromtimestamp((counter + 2) * UNLOCK_CODE_STEP_SECONDS, tz=timezone.utc)
+    return {
+        "device_serial": device_serial,
+        "code": generate_unlock_code(row[0], device_serial, counter),
+        "valid_until": valid_until.isoformat(),
+    }
