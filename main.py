@@ -1,10 +1,11 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
 import psycopg2
 import os
 import json
+import secrets
 from dotenv import load_dotenv
 import firebase_admin
 from firebase_admin import credentials
@@ -33,6 +34,22 @@ def init_firebase():
 
 
 init_firebase()
+
+# Shared secret the EmiLock app sends in the X-Device-Key header.
+DEVICE_API_KEY = os.getenv("DEVICE_API_KEY")
+if not DEVICE_API_KEY:
+    print("DEVICE_API_KEY not set; all /api/devices requests will be rejected")
+
+
+def require_device_key(x_device_key: Optional[str] = Header(default=None)):
+    """Reject device requests whose X-Device-Key header doesn't match DEVICE_API_KEY.
+
+    Fails closed: if DEVICE_API_KEY isn't configured, every request is rejected.
+    """
+    if not DEVICE_API_KEY or not x_device_key or not secrets.compare_digest(
+        x_device_key.encode(), DEVICE_API_KEY.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing device key")
 
 app = FastAPI()
 
@@ -172,7 +189,7 @@ class DeviceLocation(BaseModel):
     longitude: float
 
 
-@app.post("/api/devices/register-token")
+@app.post("/api/devices/register-token", dependencies=[Depends(require_device_key)])
 def register_device_token(payload: DeviceTokenRegister):
     """Create the device on first contact, or update its FCM token."""
     conn = get_conn()
@@ -191,7 +208,7 @@ def register_device_token(payload: DeviceTokenRegister):
     return {"device_id": device_id, "status": "registered"}
 
 
-@app.post("/api/devices/location")
+@app.post("/api/devices/location", dependencies=[Depends(require_device_key)])
 def report_device_location(payload: DeviceLocation):
     """Store a location fix. Creates the device if it hasn't registered a token yet."""
     if not (-90 <= payload.latitude <= 90 and -180 <= payload.longitude <= 180):
