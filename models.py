@@ -61,6 +61,9 @@ class Device(Base):
     provisioned_at = Column(DateTime, server_default=func.now())
     last_seen = Column(DateTime)
     unlock_secret = Column(Text)  # hex; offline unlock codes (see generate_unlock_code)
+    approval_status = Column(String(10))  # "pending" | "approved"
+    install_id_hash = Column(Text)  # sha256 of the app install's install_id
+    secret_delivered = Column(Boolean)
 
 
 class LockCommand(Base):

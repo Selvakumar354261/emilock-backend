@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, Request, Body
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
@@ -84,6 +84,16 @@ SCHEMA_UPGRADES = [
     "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS status VARCHAR(10)",
     "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS error TEXT",
     "ALTER TABLE devices ADD COLUMN IF NOT EXISTS unlock_secret TEXT",
+    # Registration approval. Devices that existed before this column are treated as approved.
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS approval_status VARCHAR(10)",
+    "UPDATE devices SET approval_status = 'approved' WHERE approval_status IS NULL",
+    # SHA-256 of the app install's random install_id, bound on first contact.
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS install_id_hash TEXT",
+    # Whether the unlock secret has reached the device. Secrets issued before this
+    # column existed were returned at creation, so count them as delivered. New rows
+    # always set it explicitly, so this backfill only touches pre-existing rows.
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS secret_delivered BOOLEAN",
+    "UPDATE devices SET secret_delivered = (unlock_secret IS NOT NULL) WHERE secret_delivered IS NULL",
 ]
 
 
@@ -225,12 +235,64 @@ def list_guarantors_for_customer(customer_id: int):
 
 
 # ---------- Device (called by the EmiLock Android app) ----------
+#
+# Registration security (the X-Device-Key is public: it ships in the APK).
+#  * An unknown serial is created as "pending". The unlock secret is issued only for
+#    devices an admin approved (POST /api/admin/devices/{serial}/approve) or
+#    pre-created (POST /api/admin/devices).
+#  * Each app install (v7+) sends a random install_id; its hash is bound to the device
+#    on first contact. The secret is delivered once, only to the bound install, so
+#    nobody else who knows the serial can collect it after approval.
+#  * Once a device has its secret, every token/location request must be signed:
+#    X-Device-Ts (unix seconds, within 5 minutes) and
+#    X-Device-Sig = hex(HMAC-SHA256(secret, serial + timestamp + body)).
+#    Unsigned or badly signed requests for such devices are rejected (401).
+#  * Before that, an existing FCM token can only be replaced by the bound install.
+
+SIGNATURE_MAX_SKEW_SECONDS = 300
+
+
+async def raw_body(request: Request) -> bytes:
+    """The exact request bytes, for signature checks (FastAPI caches the body)."""
+    return await request.body()
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def request_signature(secret_hex: str, device_serial: str, timestamp: str, body: bytes) -> str:
+    """hex(HMAC-SHA256(secret, serial + timestamp + body)). Must match RequestSigner.kt."""
+    message = device_serial.encode() + timestamp.encode() + body
+    return hmac.new(bytes.fromhex(secret_hex), message, hashlib.sha256).hexdigest()
+
+
+def _signature_valid(secret_hex: Optional[str], device_serial: str, request: Request, body: bytes) -> bool:
+    timestamp = request.headers.get("X-Device-Ts")
+    signature = request.headers.get("X-Device-Sig")
+    if not (secret_hex and timestamp and signature):
+        return False
+    try:
+        if abs(time.time() - int(timestamp)) > SIGNATURE_MAX_SKEW_SECONDS:
+            return False
+    except ValueError:
+        return False
+    expected = request_signature(secret_hex, device_serial, timestamp, body)
+    return hmac.compare_digest(expected, signature.lower())
+
+
+def _require_signature(secret_hex: str, device_serial: str, request: Request, body: bytes):
+    if not _signature_valid(secret_hex, device_serial, request, body):
+        raise HTTPException(status_code=401, detail="Invalid or missing device signature")
+
 
 class DeviceTokenRegister(BaseModel):
     device_serial: str
     # Optional: the app registers by serial even when FCM has no token yet
     # (e.g. Play services not checked in) and re-sends once it gets one.
     fcm_token: Optional[str] = None
+    # Random per-install id (v7+); proves "same install" until the secret is delivered.
+    install_id: Optional[str] = None
 
 
 class DeviceLocation(BaseModel):
@@ -240,64 +302,217 @@ class DeviceLocation(BaseModel):
 
 
 @app.post("/api/devices/register-token", dependencies=[Depends(require_device_key)])
-def register_device_token(payload: DeviceTokenRegister):
-    """Create the device on first contact, and store its FCM token if one is sent.
-
-    A call without a token (or with an empty one) never erases a stored token.
-
-    The device's offline-unlock secret is created on first registration and returned
-    ONLY in the response that creates it. The device key is public (it ships in the
-    APK), so returning it on every call would let anyone who knows a serial fetch the
-    secret and generate their own unlock codes.
-    """
+def register_device_token(payload: DeviceTokenRegister, request: Request, body: bytes = Depends(raw_body)):
+    """Register a device (pending until an admin approves it), store its FCM token,
+    and deliver its offline-unlock secret once it's approved. See the rules above."""
     token = payload.fcm_token or None
-    new_secret = secrets.token_hex(32)
+    install_hash = _sha256_hex(payload.install_id) if payload.install_id else None
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO devices (device_serial, fcm_token, last_seen, unlock_secret)
-        VALUES (%s, %s, NOW(), %s)
-        ON CONFLICT (device_serial)
-        DO UPDATE SET fcm_token = COALESCE(EXCLUDED.fcm_token, devices.fcm_token),
-                      last_seen = NOW(),
-                      unlock_secret = COALESCE(devices.unlock_secret, EXCLUDED.unlock_secret)
-        RETURNING id, fcm_token IS NOT NULL, unlock_secret = %s
-    """, (payload.device_serial, token, new_secret, new_secret))
-    device_id, has_token, secret_created = cur.fetchone()
-    conn.commit()
-    cur.close()
-    conn.close()
-    result = {"device_id": device_id, "status": "registered", "has_fcm_token": has_token}
-    if secret_created:
+    try:
+        cur.execute("""
+            SELECT id, approval_status, fcm_token, install_id_hash, unlock_secret, secret_delivered
+            FROM devices WHERE device_serial = %s FOR UPDATE
+        """, (payload.device_serial,))
+        row = cur.fetchone()
+
+        if row is None:
+            # Unknown serial: create it as pending. No secret until an admin approves.
+            cur.execute("""
+                INSERT INTO devices (device_serial, fcm_token, install_id_hash,
+                                     approval_status, secret_delivered, last_seen)
+                VALUES (%s, %s, %s, 'pending', FALSE, NOW())
+                ON CONFLICT (device_serial) DO NOTHING
+                RETURNING id
+            """, (payload.device_serial, token, install_hash))
+            created = cur.fetchone()
+            if created is None:  # another request created it in between
+                conn.rollback()
+                raise HTTPException(status_code=409, detail="Concurrent registration; retry")
+            conn.commit()
+            return {"device_id": created[0], "status": "pending", "has_fcm_token": token is not None}
+
+        device_id, approval, stored_token, stored_install, secret, delivered = row
+
+        if delivered:
+            # The device holds its secret: everything must be signed with it.
+            _require_signature(secret, payload.device_serial, request, body)
+            authorized = True
+            install_ok = stored_install is not None and (install_hash is None or install_hash == stored_install)
+            if stored_install is None and install_hash is not None:
+                stored_install = install_hash  # upgraded app proved itself by signing
+        else:
+            install_ok = (install_hash is not None and stored_install is not None
+                          and hmac.compare_digest(install_hash, stored_install))
+            token_proof = (token is not None and stored_token is not None
+                           and hmac.compare_digest(token, stored_token))
+            if stored_install is not None:
+                authorized = install_ok
+            else:
+                # Nothing bound yet (pre-created device, or registered by an older app).
+                # If it already has a token, only a caller that knows it qualifies.
+                authorized = stored_token is None or token_proof
+                if authorized and install_hash is not None:
+                    stored_install = install_hash
+                    install_ok = True
+
+        new_token = stored_token
+        if token is not None and token != stored_token:
+            if not authorized:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=403,
+                    detail="FCM token can only be replaced by the registered install",
+                )
+            new_token = token
+
+        # Deliver the secret once: approved, not yet delivered, to the bound install.
+        new_secret = None
+        if approval == "approved" and not delivered and install_ok:
+            secret = secret or secrets.token_hex(32)
+            new_secret = secret
+            delivered = True
+
+        cur.execute("""
+            UPDATE devices
+            SET fcm_token = %s, install_id_hash = %s, unlock_secret = %s,
+                secret_delivered = %s, last_seen = NOW()
+            WHERE id = %s
+        """, (new_token, stored_install, secret, delivered, device_id))
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+    result = {"device_id": device_id, "status": approval, "has_fcm_token": new_token is not None}
+    if new_secret:
         result["unlock_secret"] = new_secret
     return result
 
 
 @app.post("/api/devices/location", dependencies=[Depends(require_device_key)])
-def report_device_location(payload: DeviceLocation):
-    """Store a location fix. Creates the device if it hasn't registered a token yet."""
+def report_device_location(payload: DeviceLocation, request: Request, body: bytes = Depends(raw_body)):
+    """Store a location fix for a registered device. Devices that have their secret
+    must sign the request."""
     if not (-90 <= payload.latitude <= 90 and -180 <= payload.longitude <= 180):
         raise HTTPException(status_code=422, detail="Invalid coordinates")
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("""
-        INSERT INTO devices (device_serial, last_seen)
-        VALUES (%s, NOW())
-        ON CONFLICT (device_serial) DO UPDATE SET last_seen = NOW()
-        RETURNING id
-    """, (payload.device_serial,))
-    device_id = cur.fetchone()[0]
-    cur.execute(
-        "INSERT INTO device_locations (device_id, latitude, longitude) VALUES (%s, %s, %s)",
-        (device_id, payload.latitude, payload.longitude),
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
+    try:
+        cur.execute("""
+            SELECT id, unlock_secret, secret_delivered, install_id_hash
+            FROM devices WHERE device_serial = %s
+        """, (payload.device_serial,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Device not registered")
+        device_id, secret, delivered, _ = row
+        if delivered:
+            _require_signature(secret, payload.device_serial, request, body)
+        cur.execute(
+            "INSERT INTO device_locations (device_id, latitude, longitude) VALUES (%s, %s, %s)",
+            (device_id, payload.latitude, payload.longitude),
+        )
+        cur.execute("UPDATE devices SET last_seen = NOW() WHERE id = %s", (device_id,))
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
     return {"device_id": device_id, "status": "recorded"}
 
 
 # ---------- Admin (lock / unlock / device list) ----------
+
+class AdminDeviceCreate(BaseModel):
+    device_serial: str
+    customer_id: Optional[int] = None
+
+
+class AdminDeviceApprove(BaseModel):
+    customer_id: Optional[int] = None
+
+
+def _check_customer(cur, customer_id: Optional[int]):
+    if customer_id is None:
+        return
+    cur.execute("SELECT 1 FROM customers WHERE id = %s", (customer_id,))
+    if not cur.fetchone():
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+
+def _nudge_registration(token: Optional[str]) -> bool:
+    """Ask the app to re-register now (to collect its secret), instead of waiting for
+    its retry backoff. Best effort."""
+    if not token or not _firebase_ready():
+        return False
+    try:
+        messaging.send(messaging.Message(
+            token=token, data={"action": "register"},
+            android=messaging.AndroidConfig(priority="high"),
+        ))
+        return True
+    except Exception:
+        return False
+
+
+@app.post("/api/admin/devices", status_code=201, dependencies=[Depends(require_admin_key)])
+def create_device(payload: AdminDeviceCreate):
+    """Pre-create an approved device. Its first registration binds the app install
+    and receives the unlock secret."""
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        _check_customer(cur, payload.customer_id)
+        cur.execute("""
+            INSERT INTO devices (device_serial, customer_id, approval_status, secret_delivered)
+            VALUES (%s, %s, 'approved', FALSE)
+            ON CONFLICT (device_serial) DO NOTHING
+            RETURNING id
+        """, (payload.device_serial, payload.customer_id))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute("SELECT approval_status FROM devices WHERE device_serial = %s",
+                        (payload.device_serial,))
+            existing = cur.fetchone()[0]
+            conn.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Device already exists ({existing}); use /approve for pending devices",
+            )
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+    return {"device_id": row[0], "device_serial": payload.device_serial, "status": "approved"}
+
+
+@app.post("/api/admin/devices/{device_serial}/approve", dependencies=[Depends(require_admin_key)])
+def approve_device(device_serial: str, payload: Optional[AdminDeviceApprove] = Body(default=None)):
+    """Approve a pending device (optionally assigning its customer). The secret is
+    created now and delivered at the device's next registration from its bound install."""
+    customer_id = payload.customer_id if payload else None
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        _check_customer(cur, customer_id)
+        cur.execute("""
+            UPDATE devices
+            SET approval_status = 'approved',
+                customer_id = COALESCE(%s, customer_id),
+                unlock_secret = COALESCE(unlock_secret, %s)
+            WHERE device_serial = %s
+            RETURNING id, fcm_token
+        """, (customer_id, secrets.token_hex(32), device_serial))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Device not found")
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+    return {"device_id": row[0], "device_serial": device_serial, "status": "approved",
+            "registration_nudged": _nudge_registration(row[1])}
+
 
 def _firebase_ready() -> bool:
     try:
@@ -316,11 +531,14 @@ def send_lock_command(device_serial: str, action: str):
     conn = get_conn()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT id, fcm_token FROM devices WHERE device_serial = %s", (device_serial,))
+        cur.execute("SELECT id, fcm_token, approval_status FROM devices WHERE device_serial = %s",
+                    (device_serial,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Device not found")
-        device_id, token = row
+        device_id, token, approval = row
+        if approval != "approved":
+            raise HTTPException(status_code=409, detail="Device is pending approval")
 
         error, http_status, message_id = None, None, None
         if not token:
@@ -385,7 +603,8 @@ def list_devices():
     cur.execute("""
         SELECT d.id, d.device_serial, d.customer_id, c.name, d.lock_status,
                d.fcm_token IS NOT NULL, d.provisioned_at, d.last_seen,
-               l.latitude, l.longitude, l.recorded_at
+               l.latitude, l.longitude, l.recorded_at,
+               d.approval_status, COALESCE(d.secret_delivered, FALSE), d.install_id_hash IS NOT NULL
         FROM devices d
         LEFT JOIN customers c ON c.id = d.customer_id
         LEFT JOIN LATERAL (
@@ -414,6 +633,9 @@ def list_devices():
                 {"latitude": r[8], "longitude": r[9], "recorded_at": r[10]}
                 if r[8] is not None else None
             ),
+            "approval_status": r[11],
+            "unlock_secret_delivered": r[12],
+            "install_bound": r[13],
         }
         for r in rows
     ]
@@ -445,14 +667,18 @@ def get_unlock_code(device_serial: str):
     whether or when the code is used."""
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT unlock_secret FROM devices WHERE device_serial = %s", (device_serial,))
+    cur.execute("SELECT unlock_secret, secret_delivered FROM devices WHERE device_serial = %s",
+                (device_serial,))
     row = cur.fetchone()
     cur.close()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Device not found")
-    if not row[0]:
-        raise HTTPException(status_code=409, detail="Device has no unlock secret yet (not registered with v6+)")
+    if not row[0] or not row[1]:
+        raise HTTPException(
+            status_code=409,
+            detail="Unlock secret not on the device yet (approve it; it's delivered at the next registration)",
+        )
 
     counter = int(time.time()) // UNLOCK_CODE_STEP_SECONDS
     valid_until = datetime.fromtimestamp((counter + 2) * UNLOCK_CODE_STEP_SECONDS, tz=timezone.utc)
