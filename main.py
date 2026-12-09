@@ -514,6 +514,34 @@ def approve_device(device_serial: str, payload: Optional[AdminDeviceApprove] = B
             "registration_nudged": _nudge_registration(row[1])}
 
 
+@app.post("/api/admin/devices/{device_serial}/reset-secret", dependencies=[Depends(require_admin_key)])
+def reset_device_secret(device_serial: str):
+    """Recovery for a phone that lost its secret (app data wiped, reinstalled): it can't
+    sign any more, so every registration gets 401. This issues a new secret and unbinds
+    the install. The device stays approved and keeps its FCM token, so only a caller
+    that knows that token (the real phone) can re-bind and collect the new secret.
+    Old offline unlock codes stop working."""
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            UPDATE devices
+            SET unlock_secret = %s, secret_delivered = FALSE, install_id_hash = NULL
+            WHERE device_serial = %s
+            RETURNING id, fcm_token
+        """, (secrets.token_hex(32), device_serial))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Device not found")
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+    return {"device_id": row[0], "device_serial": device_serial, "status": "secret_reset",
+            "has_fcm_token": row[1] is not None,
+            "registration_nudged": _nudge_registration(row[1])}
+
+
 def _firebase_ready() -> bool:
     try:
         firebase_admin.get_app()
