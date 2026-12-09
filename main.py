@@ -9,8 +9,8 @@ import json
 import secrets
 from dotenv import load_dotenv
 import firebase_admin
-from firebase_admin import credentials
-from sqlalchemy import create_engine
+from firebase_admin import credentials, messaging
+from sqlalchemy import create_engine, text
 
 from models import Base
 
@@ -45,23 +45,51 @@ if not DEVICE_API_KEY:
     print("DEVICE_API_KEY not set; all /api/devices requests will be rejected")
 
 
-def require_device_key(x_device_key: Optional[str] = Header(default=None)):
-    """Reject device requests whose X-Device-Key header doesn't match DEVICE_API_KEY.
+# Admin-only secret for lock/unlock and device listing, sent as X-Admin-Key.
+# Must differ from DEVICE_API_KEY and must never be built into the Android app:
+# the APK is public, so anything in it is public.
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
+if not ADMIN_API_KEY:
+    print("ADMIN_API_KEY not set; all /api/admin requests will be rejected")
+elif ADMIN_API_KEY == DEVICE_API_KEY:
+    raise RuntimeError("ADMIN_API_KEY must be different from DEVICE_API_KEY")
 
-    Fails closed: if DEVICE_API_KEY isn't configured, every request is rejected.
-    """
-    if not DEVICE_API_KEY or not x_device_key or not secrets.compare_digest(
-        x_device_key.encode(), DEVICE_API_KEY.encode()
-    ):
+
+def _key_matches(provided: Optional[str], expected: Optional[str]) -> bool:
+    """Constant-time compare. Fails closed when the expected key isn't configured."""
+    return bool(expected) and bool(provided) and secrets.compare_digest(
+        provided.encode(), expected.encode()
+    )
+
+
+def require_device_key(x_device_key: Optional[str] = Header(default=None)):
+    """Reject device requests whose X-Device-Key header doesn't match DEVICE_API_KEY."""
+    if not _key_matches(x_device_key, DEVICE_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid or missing device key")
 
+
+def require_admin_key(x_admin_key: Optional[str] = Header(default=None)):
+    """Reject admin requests whose X-Admin-Key header doesn't match ADMIN_API_KEY."""
+    if not _key_matches(x_admin_key, ADMIN_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin key")
+
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+
+# Idempotent column additions for tables that predate models.py.
+SCHEMA_UPGRADES = [
+    "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS status VARCHAR(10)",
+    "ALTER TABLE lock_commands ADD COLUMN IF NOT EXISTS error TEXT",
+]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Create any missing tables. Existing tables are left untouched.
     Base.metadata.create_all(bind=engine)
+    # create_all never alters existing tables, so add newer columns explicitly.
+    with engine.begin() as conn:
+        for stmt in SCHEMA_UPGRADES:
+            conn.execute(text(stmt))
     yield
     engine.dispose()
 
@@ -245,3 +273,125 @@ def report_device_location(payload: DeviceLocation):
     cur.close()
     conn.close()
     return {"device_id": device_id, "status": "recorded"}
+
+
+# ---------- Admin (lock / unlock / device list) ----------
+
+def _firebase_ready() -> bool:
+    try:
+        firebase_admin.get_app()
+        return True
+    except ValueError:
+        return False
+
+
+def send_lock_command(device_serial: str, action: str):
+    """Send a high-priority FCM data message {action: lock|unlock} to the device,
+    log it in lock_commands as sent/failed, and update devices.lock_status on success.
+
+    "sent" means FCM accepted the message, not that the phone has applied it yet.
+    """
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, fcm_token FROM devices WHERE device_serial = %s", (device_serial,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Device not found")
+        device_id, token = row
+
+        error, http_status, message_id = None, None, None
+        if not token:
+            error, http_status = "Device has no FCM token registered", 409
+        elif not _firebase_ready():
+            error, http_status = "FCM is not configured on the server", 503
+        else:
+            try:
+                message_id = messaging.send(messaging.Message(
+                    token=token,
+                    data={"action": action},
+                    android=messaging.AndroidConfig(priority="high"),
+                ))
+            except Exception as e:  # invalid/expired token, network, auth...
+                error, http_status = f"{type(e).__name__}: {e}"[:500], 502
+
+        status = "failed" if error else "sent"
+        cur.execute("""
+            INSERT INTO lock_commands (device_id, command, status, error)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id, sent_at
+        """, (device_id, action, status, error))
+        command_id, sent_at = cur.fetchone()
+        if not error:
+            cur.execute(
+                "UPDATE devices SET lock_status = %s WHERE id = %s",
+                ("locked" if action == "lock" else "unlocked", device_id),
+            )
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+    result = {
+        "command_id": command_id,
+        "device_serial": device_serial,
+        "action": action,
+        "status": status,
+        "sent_at": sent_at,
+    }
+    if error:
+        raise HTTPException(status_code=http_status, detail={**result, "error": error,
+                                                             "sent_at": sent_at.isoformat()})
+    return {**result, "fcm_message_id": message_id}
+
+
+@app.post("/api/admin/devices/{device_serial}/lock", dependencies=[Depends(require_admin_key)])
+def lock_device(device_serial: str):
+    return send_lock_command(device_serial, "lock")
+
+
+@app.post("/api/admin/devices/{device_serial}/unlock", dependencies=[Depends(require_admin_key)])
+def unlock_device(device_serial: str):
+    return send_lock_command(device_serial, "unlock")
+
+
+@app.get("/api/admin/devices", dependencies=[Depends(require_admin_key)])
+def list_devices():
+    """All devices with their lock state and most recent location (if any)."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT d.id, d.device_serial, d.customer_id, c.name, d.lock_status,
+               d.fcm_token IS NOT NULL, d.provisioned_at, d.last_seen,
+               l.latitude, l.longitude, l.recorded_at
+        FROM devices d
+        LEFT JOIN customers c ON c.id = d.customer_id
+        LEFT JOIN LATERAL (
+            SELECT latitude, longitude, recorded_at
+            FROM device_locations
+            WHERE device_id = d.id
+            ORDER BY recorded_at DESC, id DESC
+            LIMIT 1
+        ) l ON TRUE
+        ORDER BY d.id
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return [
+        {
+            "id": r[0],
+            "device_serial": r[1],
+            "customer_id": r[2],
+            "customer_name": r[3],
+            "lock_status": r[4],
+            "has_fcm_token": r[5],
+            "provisioned_at": r[6],
+            "last_seen": r[7],
+            "last_location": (
+                {"latitude": r[8], "longitude": r[9], "recorded_at": r[10]}
+                if r[8] is not None else None
+            ),
+        }
+        for r in rows
+    ]

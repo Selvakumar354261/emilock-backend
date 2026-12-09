@@ -70,6 +70,8 @@ class LockCommand(Base):
     command = Column(String(10), nullable=False)
     sent_at = Column(DateTime, server_default=func.now())
     acknowledged = Column(Boolean, server_default="false")
+    status = Column(String(10))  # "sent" or "failed" (FCM accepted / rejected)
+    error = Column(Text)
 
 
 class DeviceLocation(Base):

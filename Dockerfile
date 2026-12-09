@@ -10,6 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Configure at runtime: DATABASE_URL, DEVICE_API_KEY, FIREBASE_SERVICE_ACCOUNT_JSON
+# Configure at runtime: DATABASE_URL, DEVICE_API_KEY, ADMIN_API_KEY, FIREBASE_SERVICE_ACCOUNT_JSON
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
