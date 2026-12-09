@@ -223,7 +223,9 @@ def list_guarantors_for_customer(customer_id: int):
 
 class DeviceTokenRegister(BaseModel):
     device_serial: str
-    fcm_token: str
+    # Optional: the app registers by serial even when FCM has no token yet
+    # (e.g. Play services not checked in) and re-sends once it gets one.
+    fcm_token: Optional[str] = None
 
 
 class DeviceLocation(BaseModel):
@@ -234,21 +236,26 @@ class DeviceLocation(BaseModel):
 
 @app.post("/api/devices/register-token", dependencies=[Depends(require_device_key)])
 def register_device_token(payload: DeviceTokenRegister):
-    """Create the device on first contact, or update its FCM token."""
+    """Create the device on first contact, and store its FCM token if one is sent.
+
+    A call without a token (or with an empty one) never erases a stored token.
+    """
+    token = payload.fcm_token or None
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
         INSERT INTO devices (device_serial, fcm_token, last_seen)
         VALUES (%s, %s, NOW())
         ON CONFLICT (device_serial)
-        DO UPDATE SET fcm_token = EXCLUDED.fcm_token, last_seen = NOW()
-        RETURNING id
-    """, (payload.device_serial, payload.fcm_token))
-    device_id = cur.fetchone()[0]
+        DO UPDATE SET fcm_token = COALESCE(EXCLUDED.fcm_token, devices.fcm_token),
+                      last_seen = NOW()
+        RETURNING id, fcm_token IS NOT NULL
+    """, (payload.device_serial, token))
+    device_id, has_token = cur.fetchone()
     conn.commit()
     cur.close()
     conn.close()
-    return {"device_id": device_id, "status": "registered"}
+    return {"device_id": device_id, "status": "registered", "has_fcm_token": has_token}
 
 
 @app.post("/api/devices/location", dependencies=[Depends(require_device_key)])
